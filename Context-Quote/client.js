@@ -2,16 +2,17 @@
  * Context Quote — quote conversation text, workspace files, and previewed code
  * into the composer.
  *
- * Three slot contributions and one Service registration cooperate:
+ * Slot contributions and host extension points cooperate:
  *
- * - `conversation.input.overlay` (Session scope) mounts an invisible bridge that
- *   publishes this Session's stable `inputActions` face. That slot is the only
- *   sanctioned seat that hands a plugin the composer's public action face.
- * - `shell.overlay` (root scope, the frame-wide floating layer) mounts the
- *   visible `引用` action for conversation selections.
+ * - `conversation.chat.selection-actions` (Session scope) adds `引用` to the
+ *   host's own floating text-selection pill. The host admits the selection and
+ *   hands over its text, so no DOM selection tracking is needed for transcript
+ *   text.
  * - `sidebar.right.tab.document.actions` (Session scope) publishes the quoting
  *   face for one open preview (path plus insert callbacks), which the floating
- *   `引用` action uses while a code or plain-text selection is live.
+ *   `引用` action in `shell.overlay` uses while a code or plain-text selection is live.
+ * - `shell.overlay` (root scope, the frame-wide floating layer) mounts that
+ *   visible `引用` action for previewed code and plain text selections.
  * - `contextMenus` contributions add `引用` to the host's shared menu for every
  *   captured `file` and `directory` target, so a right click on a workspace tree
  *   row, the `files` page directory bar, or a preview path bar quotes the entry.
@@ -19,7 +20,7 @@
  * The host owns the file menu itself; the plugin only contributes one row, so
  * the tree keeps its native open/copy/download items and its own dismissal and
  * keyboard behavior. The row writes the entry as an `@` reference chip through
- * the Session face published by the composer bridge.
+ * the Session input facade's `addReferences()`.
  *
  * Conversation selections become the host's native quote node through the
  * public `insertQuote()` action, so the composer shows the same quote preview
@@ -28,7 +29,7 @@
  *
  * Inserts never overwrite the draft: an `@file` / `@folder/` reference goes in
  * as a real composer chip through the Session input facade's
- * `insertReference()`, and the optional code fence follows through
+ * `addReferences()`, and the optional code fence follows through
  * `insertText()`, both revision-guarded by `captureInsertion()`. Keyboard focus
  * then returns to the composer through `SessionInput.focus()`, so the caret
  * sits after the inserted block.
@@ -47,12 +48,14 @@ window.__ModuleLoader__.load({
       'action.quoteHint': '将选中的内容引用到输入框',
       'action.quoteCodeHint': '将选中的代码引用到输入框',
       'menu.quote': '引用',
+      'menu.quoteFailed': '无法引用到输入框',
     };
     const en = {
       'action.quote': 'Quote',
       'action.quoteHint': 'Quote the selected text into the composer',
       'action.quoteCodeHint': 'Quote the selected code into the composer',
       'menu.quote': 'Quote',
+      'menu.quoteFailed': 'Could not quote into the composer',
     };
 
     /** Floating action and context-menu chrome, built only from host theme tokens. */
@@ -72,6 +75,13 @@ window.__ModuleLoader__.load({
       '.dsh-context-quote__button:focus-visible{',
       'outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px;',
       '}',
+      '.dsh-context-quote__pill{',
+      'padding:5px 10px;border:0;border-radius:0;background:transparent;',
+      'color:var(--dsw-alias-label-primary);font:var(--dsw-font-xs-13);',
+      'white-space:nowrap;cursor:pointer;',
+      '}',
+      '.dsh-context-quote__pill:focus-visible{background:var(--dsw-alias-button-floating-hover);}',
+      '@media (hover:hover){.dsh-context-quote__pill:hover{background:var(--dsw-alias-button-floating-hover);}}',
       '.dsh-context-quote__icon{display:inline-flex;flex:none;}',
     ].join('');
 
@@ -220,25 +230,35 @@ window.__ModuleLoader__.load({
      * ------------------------------------------------------------------ */
 
     /**
+     * Resolve one Session's binding and its public input facade.
+     * @param rootCtx - the plugin's client root context.
+     * @param sessionId - Session whose composer should receive the insert.
+     * @returns the binding and facade, or null when the Session/composer is unavailable.
+     */
+    function sessionInputOf(rootCtx, sessionId) {
+      const sessions = rootCtx.get('sessions');
+      if (sessions === undefined) return null;
+      const binding = sessions.binding(sessionId);
+      if (binding === undefined) return null;
+      try {
+        const conversation = rootCtx.get('conversation') ?? binding.ctx.get('conversation');
+        if (conversation === undefined) return null;
+        return { binding, input: conversation.input.for(binding.ctx) };
+      } catch {
+        // A pending submission or a disposed Session generation refuses the
+        // facade; the caller keeps the draft untouched.
+        return null;
+      }
+    }
+
+    /**
      * Resolve one Session's public input facade.
      * @param rootCtx - the plugin's client root context.
      * @param sessionId - Session whose composer should receive the insert.
      * @returns the facade, or null when the Session/composer is unavailable.
      */
     function sessionFacade(rootCtx, sessionId) {
-      const sessions = rootCtx.get('sessions');
-      if (sessions === undefined) return null;
-      const binding = sessions.binding(sessionId);
-      if (binding === undefined) return null;
-      try {
-        const conversation = binding.ctx.get('conversation');
-        if (conversation === undefined) return null;
-        return conversation.input.for(binding.ctx);
-      } catch {
-        // A pending submission or a disposed Session generation refuses the
-        // facade; the caller keeps the draft untouched.
-        return null;
-      }
+      return sessionInputOf(rootCtx, sessionId)?.input ?? null;
     }
 
     /**
@@ -260,7 +280,62 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Build the write path shared by the file menu and the preview action.
+     * Select one Session's effective directory from the list snapshot. The
+     * projected `workingDirectory` follows a changed directory; `cwd` remains
+     * the Session's original project and is only the final fallback.
+     * @param state - the Sessions list snapshot.
+     * @param sessionId - Session whose directory is requested.
+     * @returns the effective directory, or undefined for an unknown Session.
+     */
+    function selectDirectory(state, sessionId) {
+      const projected = state?.projectionsBySession?.[sessionId]?.values?.workingDirectory
+        ?? state?.byId?.[sessionId]?.projectionValues?.workingDirectory;
+      if (typeof projected === 'string') return projected;
+      return state?.byId?.[sessionId]?.cwd;
+    }
+
+    /**
+     * Read one Session's current directory at gesture time: the connected
+     * Session's live projection first, then the list snapshot.
+     * @param rootCtx - the plugin's client root context.
+     * @param sessionId - Session whose directory is requested.
+     * @returns the effective directory, or undefined when unknown.
+     */
+    function sessionDirectoryOf(rootCtx, sessionId) {
+      try {
+        const session = rootCtx.get('sessions')?.binding(sessionId)?.session;
+        const live = session?.projections?.faceOf?.('workingDirectory')?.getSnapshot?.();
+        if (typeof live === 'string') return live;
+      } catch {
+        // The Session may be cold or not retained; the list snapshot still
+        // carries its last known directory.
+      }
+      return selectDirectory(rootCtx.get('sessions')?.list?.getSnapshot?.(), sessionId);
+    }
+
+    /**
+     * Build the reference-insertion payload for one workspace entry.
+     * @param path - relative or absolute mention path.
+     * @param kind - `file` or `folder`.
+     * @returns the reference, or null when the mention grammar rejects the path.
+     */
+    function referenceFor(path, kind) {
+      const folder = kind === 'folder';
+      const mention = folder ? formatFolderMention(path) : formatFileMention(path);
+      if (mention === null) return null;
+      const name = basenameOf(path);
+      return {
+        source: REFERENCE_SOURCE,
+        ref: mention,
+        label: folder ? `${name}/` : name,
+        appearance: folder ? 'folder' : 'file',
+        clipboardText: mention,
+      };
+    }
+
+    /**
+     * Build the write path for the floating preview quote button: one `@file`
+     * chip followed by the selected code as a fenced block.
      * @param rootCtx - the plugin's client root context.
      * @param sessionId - Session that owns the composer.
      * @param inputActions - the Session composer's public action face.
@@ -273,31 +348,16 @@ window.__ModuleLoader__.load({
       }
 
       /**
-       * Insert one reference chip, separating it from preceding text when the
-       * caret sits directly after a non-space character. `insertReference`
-       * itself adds the trailing space.
+       * Insert one reference chip after the retained composer selection.
+       * `addReferences` appends without replacing selected text, adds the
+       * separating space, and re-checks editability at write time.
        * @param reference - the reference insertion payload.
        * @returns whether the chip landed.
        */
       function insertChip(reference) {
         const input = sessionFacade(rootCtx, sessionId);
         if (input === null) return false;
-        let span = capture();
-        if (span.start === span.end && span.start > 0) {
-          const draft = input.state?.getSnapshot?.()?.draft ?? '';
-          const before = draft.slice(0, span.start);
-          if (before !== '' && !/\s$/u.test(before)) {
-            // `insertText` on the collapsed span keeps the selection semantics
-            // of the composer, then the chip sees the new revision.
-            if (!inputActions.insertText(' ', span)) return false;
-            span = capture();
-          }
-        }
-        for (let attempt = 0; attempt < 3; attempt += 1) {
-          if (input.insertReference(reference, span)) return true;
-          span = capture();
-        }
-        return false;
+        return input.addReferences([reference]);
       }
 
       /**
@@ -313,49 +373,6 @@ window.__ModuleLoader__.load({
       }
 
       /**
-       * Quote one whole file or directory as an `@` chip. A directory keeps the
-       * trailing slash and the folder glyph the shipped picker uses, so the chip
-       * reads as a folder and the mention resolves to the folder itself.
-       * @param path - relative or absolute mention path.
-       * @param kind - `file` or `folder`.
-       * @returns whether the chip landed.
-       */
-      function quoteEntry(path, kind) {
-        const folder = kind === 'folder';
-        const mention = folder ? formatFolderMention(path) : formatFileMention(path);
-        if (mention === null) return false;
-        const name = basenameOf(path);
-        const reference = {
-          source: REFERENCE_SOURCE,
-          ref: mention,
-          label: folder ? `${name}/` : name,
-          appearance: folder ? 'folder' : 'file',
-          clipboardText: mention,
-        };
-        const applied = insertChip(reference);
-        if (applied) focusComposer(rootCtx, sessionId);
-        return applied;
-      }
-
-      /**
-       * Quote one whole file as an `@file` chip.
-       * @param path - relative or absolute mention path.
-       * @returns whether the chip landed.
-       */
-      function quoteFile(path) {
-        return quoteEntry(path, 'file');
-      }
-
-      /**
-       * Quote one whole directory as an `@folder/` chip.
-       * @param path - relative or absolute mention path.
-       * @returns whether the chip landed.
-       */
-      function quoteFolder(path) {
-        return quoteEntry(path, 'folder');
-      }
-
-      /**
        * Quote one selected code range as an `@file` chip followed by a fenced
        * code block. When the chip is refused, the mention itself still travels
        * as plain prompt text so the quote is never silently lost.
@@ -365,89 +382,16 @@ window.__ModuleLoader__.load({
        */
       function quoteSnippet(path, raw) {
         const code = quoteTextOf(raw);
-        const mention = formatFileMention(path);
-        if (code === '' || mention === null) return false;
-        const reference = {
-          source: REFERENCE_SOURCE,
-          ref: mention,
-          label: basenameOf(path),
-          appearance: 'file',
-          clipboardText: mention,
-        };
+        const reference = referenceFor(path, 'file');
+        if (code === '' || reference === null) return false;
         const block = `\n\n${codeFence(code, languageOf(path))}\n\n`;
         const chipped = insertChip(reference);
-        const textApplied = insertText(chipped ? block : `${mention}${block}`);
+        const textApplied = insertText(chipped ? block : `${reference.ref}${block}`);
         if (chipped || textApplied) focusComposer(rootCtx, sessionId);
         return chipped && textApplied;
       }
 
-      return { quoteFile, quoteFolder, quoteSnippet };
-    }
-
-    /* ------------------------------------------------------------------ *
-     * Session input faces
-     *
-     * The floating action and the context-menu rows live outside the Session
-     * slots, so they receive no composer action face. A Session-scope bridge
-     * publishes this Session's `inputActions` face: the floating action quotes
-     * transcript selections through it, and the root-scope menu resolves the
-     * captured target's Session face from it.
-     * ------------------------------------------------------------------ */
-
-    /** Latest published bridge, or null while no Session composer is mounted. */
-    let bridge = null;
-    /** Published faces by Session id, for menu rows addressing another Session. */
-    const sessionFaces = new Map();
-    /** Render callbacks waiting for a bridge change. */
-    const bridgeListeners = new Set();
-
-    /** Wake every bridge reader after a publish or withdraw. */
-    function wakeBridge() {
-      for (const listener of Array.from(bridgeListeners)) listener();
-    }
-
-    /**
-     * Publish one Session composer's face as the current bridge.
-     * @param face - Session id, public insert actions, and the quote action.
-     */
-    function publishBridge(face) {
-      bridge = face;
-      sessionFaces.set(face.sessionId, face);
-      wakeBridge();
-    }
-
-    /**
-     * Withdraw one composer's face without disturbing a newer bridge.
-     * @param face - the exact face the unmounting composer published.
-     */
-    function withdrawBridge(face) {
-      if (bridge === face) bridge = null;
-      if (sessionFaces.get(face.sessionId) === face) sessionFaces.delete(face.sessionId);
-      wakeBridge();
-    }
-
-    /**
-     * Resolve one Session's published composer face.
-     * @param sessionId - Session whose composer published a face.
-     * @returns the face, or undefined while that composer is unmounted.
-     */
-    function faceOf(sessionId) {
-      return sessionFaces.get(sessionId);
-    }
-
-    /**
-     * Subscribe a component to the published bridge.
-     * @returns the current bridge, or null while no Session is active.
-     */
-    function useBridge() {
-      const [, bump] = React.useReducer((count) => count + 1, 0);
-      React.useEffect(() => {
-        bridgeListeners.add(bump);
-        return () => {
-          bridgeListeners.delete(bump);
-        };
-      }, []);
-      return bridge;
+      return { quoteSnippet };
     }
 
     /* ------------------------------------------------------------------ *
@@ -524,15 +468,14 @@ window.__ModuleLoader__.load({
 
     /**
      * The floating `引用` action: appears beside a non-empty selection inside
-     * the conversation transcript or inside a code/plain-text preview and
-     * writes that selection into the composer — as a native quote node for
-     * transcript text, as a reference chip plus code fence for previewed code.
+     * a code or plain-text preview and writes that selection into the composer
+     * as a reference chip plus code fence. Conversation transcript selections
+     * are contributed to the host's own selection pill instead.
      * @param props - locale seat (`t`) for the visible label.
-     * @returns the action while a quotable selection exists; null otherwise.
+     * @returns the action while a quotable preview selection exists; null otherwise.
      */
     function QuoteAction(props) {
       const { t } = props;
-      const current = useBridge();
       const [hit, setHit] = React.useState(null);
       const [anchor, setAnchor] = React.useState(null);
 
@@ -578,32 +521,18 @@ window.__ModuleLoader__.load({
             }
             // Right Sidebar previews quote code (and plain text); Markdown,
             // images, PDFs, and other renderers keep their own behavior.
+            // Conversation text is handled by the host's selection-action pill.
             const preview = element.closest(PREVIEW_ROOT);
-            if (preview !== null) {
-              if (element.closest(CODE_SELECTION) === null) {
-                clear();
-                return;
-              }
-              const face = previewFaces.get(preview);
-              if (face === undefined) {
-                clear();
-                return;
-              }
-              setHit({ kind: 'snippet', text, face });
-              setAnchor(point);
-              return;
-            }
-            // Only the transcript quotes: the composer and every other
-            // non-conversation surface keep their own selection behavior.
-            if (element.closest('[data-conversation-scroll]') === null) {
+            if (preview === null || element.closest(CODE_SELECTION) === null) {
               clear();
               return;
             }
-            if (element.closest('[data-composer-card]') !== null) {
+            const face = previewFaces.get(preview);
+            if (face === undefined) {
               clear();
               return;
             }
-            setHit({ kind: 'transcript', text });
+            setHit({ text, face });
             setAnchor(point);
           } catch {
             clear();
@@ -631,11 +560,7 @@ window.__ModuleLoader__.load({
       }, []);
 
       if (hit === null || anchor === null) return null;
-      // A conversation quote needs its Session bridge; a preview quote carries
-      // its own write face, so it stays available independently.
-      if (hit.kind === 'transcript' && current === null) return null;
-
-      const hint = t(hit.kind === 'snippet' ? 'action.quoteCodeHint' : 'action.quoteHint');
+      const hint = t('action.quoteCodeHint');
 
       return h(
         React.Fragment,
@@ -645,6 +570,7 @@ window.__ModuleLoader__.load({
           'div',
           {
             className: 'dsh-context-quote',
+            'data-window-drag-exclude': '',
             style: {
               position: 'fixed',
               left: `${anchor.x}px`,
@@ -669,18 +595,11 @@ window.__ModuleLoader__.load({
               },
               onClick: (event) => {
                 event.preventDefault();
-                // Drop the transcript highlight before the write, so the
+                // Drop the preview highlight before the write, so the
                 // composer restores its own caret last and it stays visible.
                 window.getSelection()?.removeAllRanges();
                 try {
-                  if (hit.kind === 'snippet') {
-                    hit.face.quote(hit.text);
-                  } else if (current !== null) {
-                    // The native quote node renders the shared quote preview and
-                    // focuses the composer itself; submission then serializes the
-                    // blockquote, so no hand-built `>` text enters the draft.
-                    current.insertQuote(quoteTextOf(hit.text));
-                  }
+                  hit.face.quote(hit.text);
                 } catch {
                   // The composer may have been disposed between paint and click;
                   // the draft is untouched and the action simply closes.
@@ -698,9 +617,53 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Secondary action inside the host's floating text-selection pill. The
+     * host admits the selection and returns its current text; the action adds
+     * the same native quote node the built-in Quote action writes.
+     * @param props - owner callbacks, the Session's public input actions, and this plugin's translator.
+     * @returns the pill action button.
+     */
+    function QuoteSelectionAction(props) {
+      const { t, readText, clearSelection, dismiss, inputActions } = props;
+      return h(
+        React.Fragment,
+        null,
+        h('style', { dangerouslySetInnerHTML: { __html: CSS } }),
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'dsh-context-quote__pill',
+            title: t('action.quoteHint'),
+            'aria-label': t('action.quoteHint'),
+            onPointerDown: (event) => {
+              event.preventDefault();
+            },
+            onClick: () => {
+              const text = readText();
+              if (text === null) {
+                dismiss();
+                return;
+              }
+              try {
+                if (!inputActions.insertQuote(quoteTextOf(text))) return;
+                clearSelection();
+                dismiss();
+              } catch {
+                // The composer may have been disposed between paint and click;
+                // the draft is untouched and the host pill closes.
+              }
+            },
+          },
+          t('action.quote'),
+        ),
+      );
+    }
+
+    /**
      * Build the shared menu rows for one captured file or directory target.
-     * The row stays visible, disabled, while its Session composer is unmounted,
-     * so the menu does not change shape between Sessions.
+     * The row stays visible, disabled, while its Session input facade refuses
+     * references, so the menu does not change shape between Sessions.
      * @param rootCtx - the plugin's client root context.
      * @param t - translate function bound to this plugin's dictionary.
      * @param kind - `file` or `folder`.
@@ -710,57 +673,38 @@ window.__ModuleLoader__.load({
      */
     function entryMenuActions(rootCtx, t, kind, target, sessionId) {
       const sessions = rootCtx.get('sessions');
-      const cwd = sessions?.list?.getSnapshot?.()?.byId?.[sessionId]?.cwd;
-      const folder = kind === 'folder';
+      const cwd = sessionDirectoryOf(rootCtx, sessionId);
       // Keep the mention workspace-relative like the shipped @ picker; entries
       // outside the workspace, and the workspace root itself, stay absolute.
       const mention = mentionPathOf(target, cwd) || slashPath(target);
+      const reference = referenceFor(mention, kind);
+      const targetInput = sessionInputOf(rootCtx, sessionId);
+      const editable = () => targetInput !== null
+        && sessions !== undefined
+        && sessions.binding(sessionId) === targetInput.binding
+        && targetInput.input.canInsertReferences();
       return [
         {
           id: MENU_KEY,
           icon: { key: MENU_KEY },
           label: t('menu.quote'),
-          disabled: faceOf(sessionId) === undefined,
+          disabled: reference === null || !editable(),
+          failureLabel: t('menu.quoteFailed'),
           run: () => {
-            const face = faceOf(sessionId);
-            if (face === undefined) return;
-            const inserter = createInserter(rootCtx, sessionId, face.inputActions);
-            if (folder) inserter.quoteFolder(mention);
-            else inserter.quoteFile(mention);
+            if (reference === null || !editable()) {
+              throw new Error('Context Quote: composer unavailable');
+            }
+            if (!targetInput.input.addReferences([reference])) {
+              throw new Error('Context Quote: reference insertion refused');
+            }
+            targetInput.input.focus();
           },
         },
       ];
     }
 
     /**
-     * Build the invisible Session-scope bridge for one plugin instance: it
-     * publishes the composer's public insert face, which both the root-scope
-     * floating action and the context-menu rows resolve.
-     * @returns the bridge component.
-     */
-    function createQuoteBridge() {
-      return function QuoteBridge(props) {
-        const { sessionId, inputActions } = props;
-        React.useEffect(() => {
-          if (inputActions === undefined) return undefined;
-          const face = {
-            sessionId,
-            inputActions,
-            // The shell owns phase, blank-text, and focus handling: a locked
-            // composer refuses the insert and leaves the draft untouched.
-            insertQuote: (text) => inputActions.insertQuote(text),
-          };
-          publishBridge(face);
-          return () => {
-            withdrawBridge(face);
-          };
-        }, [inputActions, sessionId]);
-        return null;
-      };
-    }
-
-    /**
-     * Build the invisible bridge mounted in one document preview's header. It
+     * Build the invisible anchor mounted in one document preview's header. It
      * publishes the preview root's quoting face (path plus insert callbacks)
      * for the floating action.
      * @param rootCtx - the plugin's client root context.
@@ -769,7 +713,7 @@ window.__ModuleLoader__.load({
     function createPreviewAnchor(rootCtx) {
       return function PreviewQuoteAnchor(props) {
         const { sessionId, inputActions, absolutePath, useSessions } = props;
-        const cwd = useSessions((state) => state.byId[sessionId]?.cwd);
+        const cwd = useSessions((state) => selectDirectory(state, sessionId));
         const ref = React.useRef(null);
 
         React.useEffect(() => {
@@ -801,7 +745,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'locale', 'contextMenus', 'sessions'],
+      inject: ['slots', 'locale', 'contextMenus', 'sessions', 'conversation'],
       /**
        * Register the dictionaries, the shared-menu rows, and every slot
        * contribution.
@@ -843,10 +787,15 @@ window.__ModuleLoader__.load({
             QuoteAction,
           ),
         );
-        ctx.slots.inject('conversation.input.overlay', () =>
+        ctx.slots.inject('conversation.chat.selection-actions', () =>
           ctx.slots.register(
-            { name: 'conversation.input.overlay', id: 'context-quote-bridge', order: 90 },
-            createQuoteBridge(),
+            {
+              name: 'conversation.chat.selection-actions',
+              id: 'context-quote-selection',
+              order: 20,
+              locale: NS,
+            },
+            QuoteSelectionAction,
           ),
         );
         ctx.slots.inject('sidebar.right.tab.document.actions', () =>
