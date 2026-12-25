@@ -7,7 +7,13 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cleanReply, parseModelOutput, analyzeText } from '../index.js';
+import {
+  ANALYZE_PATH,
+  analyzeText,
+  apply,
+  cleanReply,
+  parseModelOutput,
+} from '../index.js';
 
 test('cleans one short reply', () => {
   assert.equal(cleanReply('发版'), '发版');
@@ -130,4 +136,124 @@ test('rejects an empty stream', async () => {
   const calls = [];
   const ctx = fakeCtx([], calls);
   assert.deepEqual(await analyzeText(ctx, '需要发版时告诉我'), []);
+});
+
+/** A post-admission request: the handler reads only method, headers and body. */
+const fakeRequest = ({ method = 'POST', headers = {}, body = '' } = {}) => ({
+  method,
+  headers,
+  async *[Symbol.asyncIterator]() {
+    if (body) yield Buffer.from(body, 'utf8');
+  },
+});
+
+/** A ServerResponse stand-in that records the status, headers and JSON body. */
+const fakeResponse = () => {
+  const headers = new Map();
+  return {
+    statusCode: 200,
+    body: '',
+    setHeader(name, value) {
+      headers.set(String(name).toLowerCase(), value);
+    },
+    getHeader(name) {
+      return headers.get(String(name).toLowerCase());
+    },
+    end(chunk = '') {
+      this.body = chunk;
+    },
+  };
+};
+
+test('registers one authenticated route that serves an admitted request', async () => {
+  const calls = [];
+  const routes = [];
+  const ctx = {
+    ...fakeCtx(
+      [
+        { type: 'text-delta', index: 0, text: '{"replies":["继续修复"]}' },
+        { type: 'finish', reason: { kind: 'stop' } },
+      ],
+      calls,
+    ),
+    webServer: {
+      register(route) {
+        routes.push(route);
+        return () => {};
+      },
+    },
+    effect(factory) {
+      return factory();
+    },
+  };
+
+  apply(ctx);
+  assert.equal(routes.length, 1);
+  const [route] = routes;
+  assert.equal(route.kind, 'exact');
+  assert.equal(route.path, ANALYZE_PATH);
+  // WebServer admits the caller before the handler runs. The obsolete
+  // connection.requestRejection() check is gone, so a host context without a
+  // `connection` service still serves the route.
+  assert.equal(route.auth, 'required');
+  assert.equal(ctx.connection, undefined);
+
+  const res = fakeResponse();
+  await route.handler(
+    fakeRequest({
+      headers: { 'content-type': 'application/json; charset=utf-8' },
+      body: JSON.stringify({ text: '需要我继续修复的话说一声' }),
+    }),
+    res,
+  );
+  assert.equal(res.statusCode, 200);
+  assert.match(res.getHeader('content-type'), /^application\/json/);
+  assert.deepEqual(JSON.parse(res.body), {
+    replies: ['继续修复'],
+    reply: '继续修复',
+  });
+  assert.equal(calls.length, 1);
+});
+
+test('answers only POST application/json requests', async () => {
+  const calls = [];
+  const routes = [];
+  const ctx = {
+    ...fakeCtx([], calls),
+    webServer: {
+      register(route) {
+        routes.push(route);
+        return () => {};
+      },
+    },
+    effect(factory) {
+      return factory();
+    },
+  };
+  apply(ctx);
+  const [route] = routes;
+
+  const get = fakeResponse();
+  await route.handler(fakeRequest({ method: 'GET' }), get);
+  assert.equal(get.statusCode, 405);
+  assert.equal(get.getHeader('allow'), 'POST');
+
+  const html = fakeResponse();
+  await route.handler(
+    fakeRequest({ headers: { 'content-type': 'text/plain' }, body: 'hi' }),
+    html,
+  );
+  assert.equal(html.statusCode, 415);
+
+  const empty = fakeResponse();
+  await route.handler(
+    fakeRequest({
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text: '   ' }),
+    }),
+    empty,
+  );
+  assert.equal(empty.statusCode, 400);
+  assert.deepEqual(JSON.parse(empty.body), { error: 'text-required' });
+  assert.equal(calls.length, 0);
 });

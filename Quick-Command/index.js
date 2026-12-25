@@ -16,10 +16,14 @@ export const name = 'quick-commands';
 
 /**
  * Services the analyze route needs. `llm` and `agentDefaultModel` provide the
- * configured route, `connection` authenticates the caller, and `webServer`
- * publishes the route.
+ * configured route and `webServer` publishes it.
+ *
+ * The route relies on WebServer's own admission instead of authenticating the
+ * caller again: in the current DSH a handler only runs for an admitted request
+ * and receives the admitting Peer. `connection.requestRejection()` no longer
+ * exists.
  */
-export const inject = ['webServer', 'llm', 'agentDefaultModel', 'connection'];
+export const inject = ['webServer', 'llm', 'agentDefaultModel'];
 
 /** Same-origin endpoint the client posts one answer to. */
 export const ANALYZE_PATH = '/plugins/dsh-quick-commands/analyze';
@@ -209,19 +213,17 @@ async function readBody(req) {
 }
 
 /**
- * Serve one analyze request: authenticate, validate, call the model, answer JSON.
+ * Serve one analyze request: validate, call the model, answer JSON.
+ *
+ * WebServer admits the request before calling this handler: the route declares
+ * `auth: 'required'`, so a request without a valid same-origin Peer never
+ * reaches this function. There is no second authentication check here.
  *
  * @param ctx - host context.
  * @param req - incoming request.
  * @param res - outgoing response.
  */
 async function handleAnalyze(ctx, req, res) {
-  const rejection = ctx.connection.requestRejection(req);
-  if (rejection !== undefined) {
-    res.statusCode = rejection;
-    res.end();
-    return;
-  }
   if (req.method !== 'POST') {
     res.statusCode = 405;
     res.setHeader('allow', 'POST');
@@ -266,6 +268,10 @@ async function handleAnalyze(ctx, req, res) {
 /**
  * Register the analyze route.
  *
+ * `auth: 'required'` is the WebServer default, stated here because this route
+ * talks to a model on the user's behalf: only an admitted same-origin caller
+ * may reach it. The model credentials stay on the Host.
+ *
  * @param ctx - host context with the injected services.
  */
 export function apply(ctx) {
@@ -274,6 +280,7 @@ export function apply(ctx) {
       ctx.webServer.register({
         kind: 'exact',
         path: ANALYZE_PATH,
+        auth: 'required',
         handler: (req, res) => handleAnalyze(ctx, req, res),
       }),
     `quick-commands: POST ${ANALYZE_PATH}`,

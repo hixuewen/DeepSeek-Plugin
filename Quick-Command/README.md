@@ -145,7 +145,7 @@ plugin_manager install_bundle target: "/absolute/path/to/DeepSeek-Plugin/Quick-C
 
 ## 测试
 
-提取逻辑是 `client.js` 里的纯函数，Host 端的模型调用与回复清洗在 `index.js`。测试用 Node 自带 runner（当前 DSH 要求 Node 24.9+，已在 Node 24.22 上跑通）：`test/suggestion.test.mjs` 把 `client.js` 中标记为“leading suggestion”的纯函数段落求值后直接断言；`test/analyze.test.mjs` 直接 `import` `index.js`，用假的 `ctx` 模拟模型流。两者都不启动浏览器、不访问网络：
+提取逻辑是 `client.js` 里的纯函数，Host 端的模型调用与回复清洗在 `index.js`。测试用 Node 自带 runner（当前 DSH 要求 Node 24.22.3+ 或 26.13.1+，已在 Node 24.22.3 上跑通）：`test/suggestion.test.mjs` 把 `client.js` 中标记为“leading suggestion”的纯函数段落求值后直接断言；`test/analyze.test.mjs` 直接 `import` `index.js`，用假的 `ctx` 模拟模型流。两者都不启动浏览器、不访问网络：
 
 ```bash
 cd Quick-Command
@@ -181,13 +181,14 @@ npm test
 
 ## 兼容性
 
-- 已对照 DeepSeek Harness `0.2.2-rc.5` 的宿主与客户端源码逐项核对，`npm test` 全部通过；宿主侧接口在本机运行中的 `0.2.2-rc.5` Desktop 上实测仍有响应（未登录请求返回 401）。浏览器内的渲染效果未做截图验证。
-- `package.json` 通过 `engines.dsh` 声明 `>=0.2.1-rc.2 <0.3.0`；不满足时安装会被拒绝。`0.2.2-rc.5` 在 `includePrerelease` 语义下满足该范围。
+- 已对照 DeepSeek Harness `0.3.0-rc.5` 的宿主与客户端源码逐项核对，`npm test` 全部通过（57 项）；宿主插件行与 `conversation.input.dock` 的 `quick-commands` 占用项在本机运行中的 `0.3.0-rc.5` Desktop 上均为 active，未登录的 analyze 请求实测返回 401（由 WebServer 路由准入拒绝，未进入 handler）。浏览器内带登录态的 AI 解析与渲染效果未做截图验证。
+- `package.json` 通过 `engines.dsh` 声明 `^0.3.0-rc.5`；不满足时安装会被拒绝。该范围接受 `0.3.0-rc.5` 及后续 0.3.x 版本，不再声明支持旧的 0.2.x。
 - 浏览器半个只使用当前版本仍在提供、且未标记废弃的接口：`conversation.input.dock` 插槽（`kind: list`、`scope: session`）及其实例标准 props `useInput` / `useSession` / `useChat` / `inputActions`，`InputActions.setDraft()` / `submit()`，`ctx.slots.inject()` / `register({ name, id, order, locale })`，`ctx.locale.register(ns, { zh, en })`。
 - `dsh.client.inject` 声明 `@deepseek-ai/dsh-client-locale`、`@deepseek-ai/dsh-client-ui-chat`、`@deepseek-ai/dsh-client-ui-conversation`：词典、`useChat` 与插槽分别由这三者提供，模块图据此先加载依赖；依赖缺失时只是不渲染对应内容，不会装载失败。
+- 客户端运行在 React 19 上：插件直接从共享模块表 `require('react')`，只用 `React.createElement` 与 hooks，不用 React 19 已移除的 API。标准 props 由插槽提供，插件不手工构造，也不读取媒体查询或主题 hook。
 - 下一步建议读取 Chat 快照的 `legacy.nodes`（当前版本仍保留该兼容切片，供输入区统计与兼容投影使用）；Chat 目标或该切片不存在时建议为空，预制/自定义命令照常显示，不会抛错。
 - 样式只依赖当前版本存在的主题 token（`--dsw-alias-*`、`--dsw-font-xs-strong-13`、`--dsw-font-family`）与输入框宽度变量（`--dsh-composer-side-clearance`、`--dsh-composer-card-max-width`）。
-- AI 解析依赖 web profile 的 `webServer`、`connection`、`llm` 与 `agentDefaultModel` 服务，以及已配置的默认模型；`POST /plugins/dsh-quick-commands/analyze` 先经 `connection.requestRejection()` 做同源与登录校验，再自行限制请求体大小与媒体类型。在 CLI / ACP 等没有 Web 服务的 profile 下接口不注册，插件继续按本地规则工作。修改 `index.js` 后需要重启 DSH。
+- AI 解析依赖 web profile 的 `webServer`、`llm` 与 `agentDefaultModel` 服务，以及已配置的默认模型；`POST /plugins/dsh-quick-commands/analyze` 由 WebServer 的路由准入把关（`auth: 'required'`，未登录或非同源请求在进入 handler 前被拒绝），handler 只限制请求体大小与媒体类型。当前版本已移除 `connection.requestRejection()`，插件不再注入 `connection`。在 CLI / ACP 等没有 Web 服务的 profile 下接口不注册，插件继续按本地规则工作。修改 `index.js` 后需要重启 DSH。
 - `ctx.llm.stream()` 的 `purpose: 'quick-commands'` 是辅助用途标记：当前版本只在类型层要求生产方声明用途（`LlmRequestPurposeMap`），运行时仍接受字符串，纯 JS bundle 无需额外声明。
 
 ## 实现结构
