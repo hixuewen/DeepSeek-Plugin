@@ -22,9 +22,9 @@ const end = source.indexOf(END);
 assert.ok(start >= 0 && end > start, 'extraction section markers missing');
 
 const compile = new Function(
-  `const MAX_LENGTH = 40;\n${source.slice(start, end)}\nreturn { extractAction, extractWaitingAction, extractSuggestedOptions };`,
+  `const MAX_LENGTH = 40;\n${source.slice(start, end)}\nreturn { extractAction, extractWaitingAction, extractSuggestedOptions, latestAssistantText };`,
 );
-const { extractAction, extractSuggestedOptions } = compile();
+const { extractAction, extractSuggestedOptions, latestAssistantText } = compile();
 
 const cases = [
   // Replies the Agent quotes directly.
@@ -440,4 +440,116 @@ test('extracts a table under a next-step heading with no question after it', () 
     'A. 卡住再填',
     'B. 直接断 recv 侧',
   ]);
+});
+
+/* --- keyed Chat snapshot: read the latest finalized assistant prose -------- */
+
+/** Build the two keyed readers the extractor uses from an ordered row list. */
+const chatSnapshotOf = (rows) => {
+  const byKey = new Map(rows.map((row) => [row.key, row]));
+  return {
+    order: rows.map((row) => row.key),
+    nodes: { get: (key) => byKey.get(key) },
+  };
+};
+
+/** One visible settled assistant row in the DSH 0.4 ChatSnapshot shape. */
+const assistantRow = (key, text, data = {}) => ({
+  key,
+  kind: 'assistant-step',
+  visibility: 'visible',
+  data: {
+    status: 'settled',
+    turn: 1,
+    step: 1,
+    time: 0,
+    blocks: [
+      { kind: 'reasoning', text: 'thinking' },
+      { kind: 'text', text },
+    ],
+    ...data,
+  },
+});
+
+test('reads the latest assistant-step through order and nodes.get', () => {
+  const snapshot = chatSnapshotOf([
+    assistantRow('assistant:1', '第一步完成。'),
+    { key: 'tool:1', kind: 'tool-call', data: { root: {} } },
+    assistantRow('assistant:2', '需要我发版的话说一声。'),
+    { key: 'turn-tail:1', kind: 'turn-tail', data: {} },
+  ]);
+  assert.equal(latestAssistantText(snapshot), '需要我发版的话说一声。');
+});
+
+test('joins the text blocks of the finalized assistant step', () => {
+  const snapshot = chatSnapshotOf([
+    assistantRow('assistant:1', '', {
+      finalNode: {
+        kind: 'assistant',
+        blocks: [
+          { kind: 'text', text: '先给出结论。' },
+          { kind: 'tool-call', callId: 'c1', name: 'read', argsRaw: '{}' },
+          { kind: 'text', text: '   ' },
+          { kind: 'text', text: '下一步要我改哪一项？' },
+        ],
+      },
+    }),
+  ]);
+  assert.equal(
+    latestAssistantText(snapshot),
+    '先给出结论。\n下一步要我改哪一项？',
+  );
+});
+
+test('ignores a streaming assistant row and keeps the previous answer', () => {
+  const snapshot = chatSnapshotOf([
+    assistantRow('assistant:1', '需要我继续修复的话告诉我。'),
+    assistantRow('assistant:2', '正在生成的半句话', {
+      status: 'running',
+      finalNode: undefined,
+    }),
+  ]);
+  assert.equal(latestAssistantText(snapshot), '需要我继续修复的话告诉我。');
+});
+
+test('skips rows without text and reads an interrupted reply', () => {
+  const snapshot = chatSnapshotOf([
+    assistantRow('assistant:1', '直接说「继续修复编译」即可。'),
+    assistantRow('assistant:2', '', {
+      blocks: [{ kind: 'reasoning', text: 'only reasoning' }],
+    }),
+    assistantRow('assistant:3', '要继续吗？', {
+      status: 'interrupted',
+      finalNode: undefined,
+    }),
+  ]);
+  assert.equal(latestAssistantText(snapshot), '要继续吗？');
+});
+
+test('reads only rows listed in snapshot.order', () => {
+  const snapshot = chatSnapshotOf([assistantRow('assistant:1', '上一条回答。')]);
+  const getVisible = snapshot.nodes.get;
+  snapshot.nodes.get = (key) => (key === 'hidden-tail'
+    ? assistantRow('hidden-tail', '不在可见顺序里的回答。')
+    : getVisible(key));
+  assert.equal(latestAssistantText(snapshot), '上一条回答。');
+});
+
+test('returns empty without keyed nodes and does not read the removed legacy slice', () => {
+  assert.equal(latestAssistantText(undefined), '');
+  assert.equal(latestAssistantText(null), '');
+  assert.equal(latestAssistantText({ order: [], nodes: {} }), '');
+  assert.equal(
+    latestAssistantText({
+      legacy: {
+        nodes: [
+          {
+            kind: 'assistant',
+            blocks: [{ kind: 'text', text: '旧版回答。' }],
+          },
+        ],
+      },
+    }),
+    '',
+  );
 });

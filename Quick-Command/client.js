@@ -1190,17 +1190,15 @@ window.__ModuleLoader__.load({
     };
 
     /**
-     * Join the prose blocks of one finalized assistant message.
+     * Join the prose blocks of one assistant row.
      *
-     * @param node - a Conversation node from the Chat snapshot.
+     * @param blocks - assistant content blocks from a Chat snapshot.
      * @returns its text blocks joined by newlines, or an empty string.
      */
-    const assistantTextOf = (node) => {
-      if (!node || node.kind !== 'assistant' || !Array.isArray(node.blocks)) {
-        return '';
-      }
+    const assistantTextOf = (blocks) => {
+      if (!Array.isArray(blocks)) return '';
       let text = '';
-      for (const block of node.blocks) {
+      for (const block of blocks) {
         if (
           block &&
           block.kind === 'text' &&
@@ -1214,15 +1212,33 @@ window.__ModuleLoader__.load({
     };
 
     /**
-     * The prose of the latest assistant message that carries text.
+     * The prose of the latest visible assistant row in a keyed Chat snapshot.
      *
-     * @param nodes - Conversation nodes loaded for the current Session.
+     * DSH 0.4 exposes `ChatSnapshot.order` and `ChatSnapshot.nodes.get(key)`.
+     * Rows are walked in presentation order, newest first. `assistant-step`
+     * rows that are still streaming are skipped; settled and interrupted
+     * replies carry their final blocks in `data.finalNode` (or `data.blocks`).
+     *
+     * @param snapshot - the Chat snapshot provided by `useChat`.
      * @returns the latest assistant prose, or an empty string.
      */
-    const latestAssistantText = (nodes) => {
-      if (!Array.isArray(nodes)) return '';
-      for (let index = nodes.length - 1; index >= 0; index -= 1) {
-        const text = assistantTextOf(nodes[index]);
+    const latestAssistantText = (snapshot) => {
+      if (
+        !snapshot ||
+        !Array.isArray(snapshot.order) ||
+        !snapshot.nodes ||
+        typeof snapshot.nodes.get !== 'function'
+      ) {
+        return '';
+      }
+      for (let index = snapshot.order.length - 1; index >= 0; index -= 1) {
+        const node = snapshot.nodes.get(snapshot.order[index]);
+        if (!node || node.kind !== 'assistant-step' || !node.data) continue;
+        if (node.data.status === 'running') continue;
+        const blocks = node.data.finalNode && Array.isArray(node.data.finalNode.blocks)
+          ? node.data.finalNode.blocks
+          : node.data.blocks;
+        const text = assistantTextOf(blocks);
         if (text) return text;
       }
       return '';
@@ -1501,12 +1517,11 @@ window.__ModuleLoader__.load({
         getVisibleBuiltin,
         getVisibleBuiltin,
       );
-      // `useChat` and its `legacy` slice belong to the Chat target; guard both so
-      // a composition without them keeps the fixed commands instead of throwing.
+      // `useChat` belongs to the Chat target; guard it so a composition without
+      // that target keeps the fixed commands instead of throwing. The snapshot
+      // is read through its keyed rows (`order` plus `nodes.get`).
       const useChat = typeof props.useChat === 'function' ? props.useChat : noChat;
-      const lastAnswer = useChat((state) =>
-        latestAssistantText(state && state.legacy ? state.legacy.nodes : undefined),
-      );
+      const lastAnswer = useChat((state) => latestAssistantText(state));
 
       const [dismissed, setDismissed] = React.useState(false);
       const [adding, setAdding] = React.useState(false);

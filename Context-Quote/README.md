@@ -4,7 +4,7 @@
 
 ## 安装
 
-需要 DSH（`@deepseek-ai/dsh`）宿主；`engines.dsh` 声明支持 `^0.3.0-rc.5`。对话选区接入宿主的 `conversation.chat.selection-actions` 扩展点，预览引用走 `shell.overlay` 与 `sidebar.right.tab.document.actions` 插槽，右键入口使用宿主提供的 `contextMenus` 扩展点。
+需要 DSH（`@deepseek-ai/dsh`）宿主；`engines.dsh` 声明支持 `^0.4.0-rc.1`。对话选区接入宿主的 `conversation.chat.selection-actions` 扩展点，预览引用走 `shell.overlay` 与 `sidebar.right.tab.document.actions` 插槽，右键入口使用宿主提供的 `contextMenus` 扩展点。
 
 一条命令装进目标 profile（下例为 `web`，换成其他 profile 名同理）：
 
@@ -49,7 +49,7 @@ dsh plugin --profile web remove @local/dsh-context-quote
 
 ### 右侧代码片段
 
-- **只认代码与纯文本预览**：右侧文档预览里的代码文件、纯文本文件选中后浮出 `引用`；Markdown、图片、PDF 等其他预览保持自己的选择行为。
+- **只认代码与纯文本预览**：右侧文档预览里的代码文件（当前版本固定使用只读 CodeMirror 查看器）、纯文本文件选中后浮出 `引用`；Markdown、图片、PDF 等其他预览保持自己的选择行为。
 - **引用 chip + 代码块**：先插入一个真正的 `@文件` 引用 chip（和手动 `@` 补全插入的 chip 完全一致：文件图标 + 文件名，不显示 `@` 字符；底层引用仍是完整路径），再插入带语言标注的围栏代码块：
 
   ````
@@ -67,7 +67,7 @@ dsh plugin --profile web remove @local/dsh-context-quote
 
 - **加进宿主自己的菜单**：插件通过宿主的共享右键菜单（`contextMenus` 的 `file` / `directory` 目标）注册 `引用`，所以右键右侧文件树里的文件行、目录行，`files` 页顶部的工作区路径栏，以及预览顶部的文件路径栏，都会在原生菜单里看到 `引用`。其余原生项（在应用中打开、复制路径、下载等）和菜单的关闭、键盘导航、点击外部关闭等行为保持不变；加载提示、失败提示与空白区域不会出现 `引用`。
 - **文件与目录**：文件插入 `@文件` 引用 chip（文件图标 + 文件名）；目录插入目录引用 chip——文件夹图标、标签带尾斜杠（`src/`），底层引用为 `@src/`。这正是 `@` 补全语法里区分目录与文件的写法，提交后对话里的目录引用同样按文件夹渲染。目录行本身照常支持左键展开/收起。
-- **路径处理**：条目在工作区内时尽量使用工作区相对路径；工作区外保留绝对路径；路径含空格自动使用引用语法——文件为 `@"path with spaces"`，目录为 `@"path with spaces/"`（尾斜杠保留在引号内）。工作区路径栏右键插入的是工作区根目录的绝对路径引用。
+- **路径处理**：本地工作区条目在工作区内时尽量使用工作区相对路径，工作区外保留绝对路径；文件来自非本机执行主机（菜单目标或预览带 `hostId`）时始终使用该主机上的绝对路径，避免用本地 `workingDirectory` 投影去相对化远程路径。路径含空格自动使用引用语法——文件为 `@"path with spaces"`，目录为 `@"path with spaces/"`（尾斜杠保留在引号内）。工作区路径栏右键插入的是工作区根目录的绝对路径引用。
 - **输入框不可写入时禁用**：当前会话的输入框未挂载、正在提交/发送，或会话已不可继续时，`引用` 仍然显示，但处于禁用态，不会写入任何内容。
 
 ### 通用写入行为
@@ -88,11 +88,17 @@ dsh plugin --profile web remove @local/dsh-context-quote
 | `sidebar.right.tab.document.actions` | session | 不可见的锚点：把当前预览的文件路径与写入动作发布给浮动按钮 |
 | `contextMenus`（`file` / `directory`） | root | 在宿主共享右键菜单里各注册一条 `引用`，点击后写入 `@` 引用 chip |
 
-对话选区由宿主自己的 `conversation.chat.selection-actions` 胶囊渲染，插件只贡献一个动作；预览选区仍由 `shell.overlay` 里的浮动按钮处理。右键菜单在打开时通过 `conversation.input.for(binding.ctx)` 解析被点击会话的输入门面，并在执行时重新检查 `canInsertReferences()` 与绑定是否还是同一代；工作区相对路径按会话当前的 `workingDirectory` 投影计算。
+对话选区由宿主自己的 `conversation.chat.selection-actions` 胶囊渲染，插件只贡献一个动作；预览选区仍由 `shell.overlay` 里的浮动按钮处理。右键菜单在打开时通过 `conversation.input.for(binding.ctx)` 解析被点击会话的输入门面，并在执行时重新检查 `canInsertReferences()` 与绑定是否还是同一代；本地条目按会话当前的 `workingDirectory` 投影计算相对路径，带 `hostId` 的远程条目保留主机绝对路径。
 
-右键入口不再依赖宿主 DOM：宿主把文件/目录行和路径栏都捕获成 `file` / `directory` 菜单目标，插件只贡献菜单行，因此宿主树结构变化不会让入口失效。预览浮动按钮仍通过宿主渲染的 `data-*` 属性定位（`data-textpreview-url` / `data-code-preview` / `data-textpreview-plain`）；除预览锚点外不修改宿主 DOM。
+右键入口不再依赖宿主 DOM：宿主把文件/目录行和路径栏都捕获成 `file` / `directory` 菜单目标，插件只贡献菜单行，因此宿主树结构变化不会让入口失效。预览浮动按钮仍通过宿主渲染的 `data-*` 属性定位（`data-textpreview-url` / `data-code-viewer` / `data-textpreview-plain`）；除预览锚点外不修改宿主 DOM。
 
 样式只用宿主主题 token（`--dsw-alias-*`）。
+
+## 兼容性
+
+- 已对照 DeepSeek Harness `0.4.0-rc.1` 的宿主与客户端源码核对，`engines.dsh` 声明为 `^0.4.0-rc.1`。
+- 代码预览固定使用只读 CodeMirror 查看器：浮动按钮通过 `[data-code-viewer]` 识别代码选区；对话选区、预览动作、上下文菜单与输入门面使用的插槽和服务在该版本中仍被提供。
+- 本机运行中的 `0.4.0-rc.1` Desktop 上，宿主插件行 `include:context-quote` 为 active，`conversation.chat.selection-actions` 的 `context-quote-selection`、`sidebar.right.tab.document.actions` 的 `context-quote-document`、`shell.overlay` 的 `context-quote-action` 占用项均已注册。浏览器内的代码选区浮动按钮、右键菜单与写入交互未做截图或交互验证。
 
 ## 文件
 

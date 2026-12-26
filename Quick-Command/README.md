@@ -181,12 +181,12 @@ npm test
 
 ## 兼容性
 
-- 已对照 DeepSeek Harness `0.3.0-rc.5` 的宿主与客户端源码逐项核对，`npm test` 全部通过（57 项）；宿主插件行与 `conversation.input.dock` 的 `quick-commands` 占用项在本机运行中的 `0.3.0-rc.5` Desktop 上均为 active，未登录的 analyze 请求实测返回 401（由 WebServer 路由准入拒绝，未进入 handler）。浏览器内带登录态的 AI 解析与渲染效果未做截图验证。
-- `package.json` 通过 `engines.dsh` 声明 `^0.3.0-rc.5`；不满足时安装会被拒绝。该范围接受 `0.3.0-rc.5` 及后续 0.3.x 版本，不再声明支持旧的 0.2.x。
+- 已对照 DeepSeek Harness `0.4.0-rc.1` 的宿主与客户端源码逐项核对，`npm test` 全部通过（63 项）；宿主插件行 `include:quick-commands` 与 `conversation.input.dock` 的 `quick-commands` 占用项在本机运行中的 `0.4.0-rc.1` Desktop 上均为 active，未登录的 analyze 请求实测返回 401（由 WebServer 路由准入拒绝，未进入 handler）。浏览器内带登录态的 AI 解析、快捷行渲染与点击发送未做截图或交互验证。
+- `package.json` 通过 `engines.dsh` 声明 `^0.4.0-rc.1`；不满足时安装会被拒绝。该范围接受 `0.4.0-rc.1` 及后续 0.4.x 版本。
 - 浏览器半个只使用当前版本仍在提供、且未标记废弃的接口：`conversation.input.dock` 插槽（`kind: list`、`scope: session`）及其实例标准 props `useInput` / `useSession` / `useChat` / `inputActions`，`InputActions.setDraft()` / `submit()`，`ctx.slots.inject()` / `register({ name, id, order, locale })`，`ctx.locale.register(ns, { zh, en })`。
 - `dsh.client.inject` 声明 `@deepseek-ai/dsh-client-locale`、`@deepseek-ai/dsh-client-ui-chat`、`@deepseek-ai/dsh-client-ui-conversation`：词典、`useChat` 与插槽分别由这三者提供，模块图据此先加载依赖；依赖缺失时只是不渲染对应内容，不会装载失败。
 - 客户端运行在 React 19 上：插件直接从共享模块表 `require('react')`，只用 `React.createElement` 与 hooks，不用 React 19 已移除的 API。标准 props 由插槽提供，插件不手工构造，也不读取媒体查询或主题 hook。
-- 下一步建议读取 Chat 快照的 `legacy.nodes`（当前版本仍保留该兼容切片，供输入区统计与兼容投影使用）；Chat 目标或该切片不存在时建议为空，预制/自定义命令照常显示，不会抛错。
+- 下一步建议读取 Chat 快照的键控节点：按 `snapshot.order` 从后向前遍历可见行，用 `snapshot.nodes.get(key)` 读取 `assistant-step` 行的 `blocks`（已定稿时优先读 `finalNode.blocks`），并跳过仍在流式生成的 `status === 'running'` 行。当前版本已移除 `ChatSnapshot.legacy`，插件不再读取该切片；Chat 目标或键控节点不存在时建议为空，预制/自定义命令照常显示，不会抛错。
 - 样式只依赖当前版本存在的主题 token（`--dsw-alias-*`、`--dsw-font-xs-strong-13`、`--dsw-font-family`）与输入框宽度变量（`--dsh-composer-side-clearance`、`--dsh-composer-card-max-width`）。
 - AI 解析依赖 web profile 的 `webServer`、`llm` 与 `agentDefaultModel` 服务，以及已配置的默认模型；`POST /plugins/dsh-quick-commands/analyze` 由 WebServer 的路由准入把关（`auth: 'required'`，未登录或非同源请求在进入 handler 前被拒绝），handler 只限制请求体大小与媒体类型。当前版本已移除 `connection.requestRejection()`，插件不再注入 `connection`。在 CLI / ACP 等没有 Web 服务的 profile 下接口不注册，插件继续按本地规则工作。修改 `index.js` 后需要重启 DSH。
 - `ctx.llm.stream()` 的 `purpose: 'quick-commands'` 是辅助用途标记：当前版本只在类型层要求生产方声明用途（`LlmRequestPurposeMap`），运行时仍接受字符串，纯 JS bundle 无需额外声明。
@@ -199,7 +199,7 @@ npm test
 | `POST /plugins/dsh-quick-commands/analyze` | host | 同源、鉴权的分析接口，用默认模型把最后一条回答提取成 0～5 条回复（`{ replies }`） |
 
 - 可见性来自 `useSession()`（`running` / `openState` / `blank`）和 `useInput()`（`phase` / `draft`），只订阅需要的切片；宿主的 `blank`（新会话标记）为真时整行不渲染，首轮对话结束后随 `blank` 变为 `false` 自动出现。
-- 下一步建议用插槽自带的 `useChat()` 订阅 `legacy.nodes`（Chat 目标或其兼容切片缺席时退回空文本，只隐藏建议），只把“最后一条 Assistant 文本”作为 selector 结果；提取函数是纯函数，文本不变就不重新计算，也不轮询。先看收尾处是否列了多个选项（`extractSuggestedOptions` 拆成 2～5 个 chip）：列表或 markdown 表格被“选一项”的引导词或反问句包围，或者列表本身就是整条回答的最后一段且每项都以动作开头，都算；表格先由 `tableBlocksOf` 按“表头 + 分隔行”识别、取第一列，再把这些行从文本里抹掉，避免同一批内容又被当成列表。没有这种列表时，再按单条规则提取：引号动作、冒号后的短回复、问句（“接着做哪一项”这类纯选择疑问会被 `CHOICE_ASK` 丢弃），最后回退到“完成后告诉我”这类等待条件。
+- 下一步建议用插槽自带的 `useChat()` 订阅键控快照，按 `order` + `nodes.get(key)` 读出“最后一条已定稿的 Assistant 文本”作为 selector 结果（Chat 目标或键控节点缺席时退回空文本，只隐藏建议）；提取函数是纯函数，文本不变就不重新计算，也不轮询。先看收尾处是否列了多个选项（`extractSuggestedOptions` 拆成 2～5 个 chip）：列表或 markdown 表格被“选一项”的引导词或反问句包围，或者列表本身就是整条回答的最后一段且每项都以动作开头，都算；表格先由 `tableBlocksOf` 按“表头 + 分隔行”识别、取第一列，再把这些行从文本里抹掉，避免同一批内容又被当成列表。没有这种列表时，再按单条规则提取：引号动作、冒号后的短回复、问句（“接着做哪一项”这类纯选择疑问会被 `CHOICE_ASK` 丢弃），最后回退到“完成后告诉我”这类等待条件。
 - 开启 AI 解析时，客户端在回答变化后向同源接口发一次请求（`AbortController` 超时、按回答文本缓存 20 条），模型返回前先显示本地结果；失败、404 或超时回退本地结果。Host 端用 `agentDefaultModel.currentSelection()` 选路、`ctx.llm.stream()` 调用，`maxTokens` 320、超时 8 秒，返回 `{ replies }` 数组。
 - 预制命令的删除记录与自定义命令各由一个模块级 store + `useSyncExternalStore` 在各会话实例间共享，写入 `localStorage`；监听 `storage` 事件做跨标签页同步。AI 开关同样走这套 store。
 - 样式只使用宿主主题 token（`--dsw-alias-*`）与输入框宽度变量，明暗主题自动适配。

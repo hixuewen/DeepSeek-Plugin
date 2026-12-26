@@ -91,8 +91,13 @@ window.__ModuleLoader__.load({
     const MENU_KEY = 'context-quote.quote';
     /** Preview roots that publish their own file identity. */
     const PREVIEW_ROOT = '[data-textpreview-url]';
-    /** Renderers whose selection reads as code rather than prose. */
-    const CODE_SELECTION = '[data-code-preview], [data-textpreview-plain]';
+    /**
+     * Renderers whose selection reads as code rather than prose. Code files now
+     * always open in the read-only CodeMirror viewer (`[data-code-viewer]`),
+     * whose `.cm-content` is `contenteditable="false"`, so the editable-surface
+     * guard in the floating action lets these selections through.
+     */
+    const CODE_SELECTION = '[data-code-viewer], [data-textpreview-plain]';
 
     /* ------------------------------------------------------------------ *
      * Path and payload helpers
@@ -669,14 +674,18 @@ window.__ModuleLoader__.load({
      * @param kind - `file` or `folder`.
      * @param target - the path the host captured for the entry.
      * @param sessionId - Session that owns the composer and the workspace.
+     * @param hostId - non-local execution host id, absent for the local filesystem.
      * @returns the menu rows for the captured target.
      */
-    function entryMenuActions(rootCtx, t, kind, target, sessionId) {
+    function entryMenuActions(rootCtx, t, kind, target, sessionId, hostId) {
       const sessions = rootCtx.get('sessions');
-      const cwd = sessionDirectoryOf(rootCtx, sessionId);
+      // A non-local execution host keeps its absolute path: the Session's local
+      // workingDirectory projection does not describe a directory on that host.
+      const cwd = hostId === undefined ? sessionDirectoryOf(rootCtx, sessionId) : undefined;
       // Keep the mention workspace-relative like the shipped @ picker; entries
-      // outside the workspace, and the workspace root itself, stay absolute.
-      const mention = mentionPathOf(target, cwd) || slashPath(target);
+      // outside the workspace, entries on another host, and the workspace root
+      // itself, stay absolute.
+      const mention = (hostId === undefined ? mentionPathOf(target, cwd) : '') || slashPath(target);
       const reference = referenceFor(mention, kind);
       const targetInput = sessionInputOf(rootCtx, sessionId);
       const editable = () => targetInput !== null
@@ -712,8 +721,12 @@ window.__ModuleLoader__.load({
      */
     function createPreviewAnchor(rootCtx) {
       return function PreviewQuoteAnchor(props) {
-        const { sessionId, inputActions, absolutePath, useSessions } = props;
-        const cwd = useSessions((state) => selectDirectory(state, sessionId));
+        const { sessionId, inputActions, absolutePath, hostId, useSessions } = props;
+        // A non-local execution host keeps its absolute path: the Session's local
+        // workingDirectory projection does not describe a directory on that host.
+        const cwd = useSessions((state) => (
+          hostId === undefined ? selectDirectory(state, sessionId) : undefined
+        ));
         const ref = React.useRef(null);
 
         React.useEffect(() => {
@@ -723,8 +736,8 @@ window.__ModuleLoader__.load({
           const root = node.closest(PREVIEW_ROOT);
           if (root === null) return undefined;
           // Keep the mention workspace-relative like the shipped @ picker;
-          // files outside the workspace stay absolute.
-          const mention = mentionPathOf(absolutePath, cwd) || slashPath(absolutePath);
+          // files outside the workspace, or on another host, stay absolute.
+          const mention = (hostId === undefined ? mentionPathOf(absolutePath, cwd) : '') || slashPath(absolutePath);
           previewFaces.set(root, {
             quote(text) {
               createInserter(rootCtx, sessionId, inputActions).quoteSnippet(mention, text);
@@ -733,7 +746,7 @@ window.__ModuleLoader__.load({
           return () => {
             previewFaces.delete(root);
           };
-        }, [absolutePath, cwd, inputActions, sessionId]);
+        }, [absolutePath, cwd, hostId, inputActions, sessionId]);
 
         return h('span', {
           ref,
@@ -764,7 +777,7 @@ window.__ModuleLoader__.load({
               id: 'context-quote.file',
               target: 'file',
               order: 40,
-              resolve: ({ sessionId, path }) => entryMenuActions(ctx, t, 'file', path, sessionId),
+              resolve: ({ sessionId, path, hostId }) => entryMenuActions(ctx, t, 'file', path, sessionId, hostId),
             }),
           'context-quote: file menu',
         );
@@ -774,7 +787,7 @@ window.__ModuleLoader__.load({
               id: 'context-quote.directory',
               target: 'directory',
               order: 40,
-              resolve: ({ sessionId, path }) => entryMenuActions(ctx, t, 'folder', path, sessionId),
+              resolve: ({ sessionId, path, hostId }) => entryMenuActions(ctx, t, 'folder', path, sessionId, hostId),
             }),
           'context-quote: directory menu',
         );
